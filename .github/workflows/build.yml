@@ -1,0 +1,166 @@
+name: Build and publish
+
+on:
+  schedule:
+    # Check daily at 04:00 UTC
+    - cron: "0 4 * * *"
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "README.md"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild even if upstream versions have not changed"
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-nginx-fancyindex-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BASE_IMAGE: nginx/nginx-unprivileged:stable-alpine
+  PLATFORM: linux/arm64
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image name and upstream versions
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_NAME="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+          BASE_DIGEST="$(docker buildx imagetools inspect --raw "${BASE_IMAGE}" | jq -r '
+            if .manifests then
+              (first(.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest)) // empty
+            else
+              empty
+            end
+          ')"
+          if [ -z "${BASE_DIGEST}" ]; then
+            BASE_DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          fi
+          echo "base_digest=${BASE_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          # Get latest release tag of aperezdc/ngx-fancyindex
+          FANCYINDEX_REF="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/aperezdc/ngx-fancyindex/releases/latest \
+            | jq -r '.tag_name // empty' || true)"
+          if [ -z "${FANCYINDEX_REF}" ]; then
+            FANCYINDEX_REF="master"
+          fi
+          echo "fancyindex_ref=${FANCYINDEX_REF}" >> "$GITHUB_OUTPUT"
+
+          echo "Got:"
+          echo "IMAGE_NAME=${IMAGE_NAME}"
+          echo "BASE_IMAGE=${BASE_IMAGE}"
+          echo "BASE_DIGEST=${BASE_DIGEST}"
+          echo "FANCYINDEX_REF=${FANCYINDEX_REF}"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if published image is already up to date
+        id: check
+        run: |
+          set -euo pipefail
+
+          SHOULD_BUILD="true"
+          if [ "${{ github.event_name }}" = "schedule" ] || { [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_rebuild }}" = "false" ]; }; then
+            if docker pull "${{ steps.upstream.outputs.image_name }}:latest" >/dev/null 2>&1; then
+              CUR_BASE_DIGEST="$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}' "${{ steps.upstream.outputs.image_name }}:latest" || true)"
+              CUR_FANCY_REF="$(docker inspect --format '{{ index .Config.Labels "dev.fancyindex.ref" }}' "${{ steps.upstream.outputs.image_name }}:latest" || true)"
+
+              echo "Currently published:"
+              echo "CUR_BASE_DIGEST=${CUR_BASE_DIGEST}"
+              echo "CUR_FANCY_REF=${CUR_FANCY_REF}"
+
+              if [ "${CUR_BASE_DIGEST}" = "${{ steps.upstream.outputs.base_digest }}" ] && \
+                 [ "${CUR_FANCY_REF}" = "${{ steps.upstream.outputs.fancyindex_ref }}" ]; then
+                echo "Published image already matches upstream"
+                SHOULD_BUILD="false"
+              fi
+            else
+              echo "Proceeding with initial build"
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+
+          if [ "${SHOULD_BUILD}" = "true" ]; then
+            docker pull --platform "${PLATFORM}" "${BASE_IMAGE}" >/dev/null
+            NGINX_VER="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${BASE_IMAGE}" | sed -n 's/^NGINX_VERSION=//p')"
+            if [ -z "${NGINX_VER}" ]; then
+              NGINX_VER="$(docker run --rm --entrypoint nginx "${BASE_IMAGE}" -v 2>&1 | sed -n 's|.*nginx/||p')"
+            fi
+            FANCY_CLEAN="${{ steps.upstream.outputs.fancyindex_ref }}"
+            FANCY_CLEAN="${FANCY_CLEAN#v}"
+            echo "nginx_version=${NGINX_VER}" >> "$GITHUB_OUTPUT"
+            echo "fancy_clean=${FANCY_CLEAN}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push ARM64 image to GHCR
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORM }}
+          pull: true
+          push: true
+          tags: |
+            ${{ steps.upstream.outputs.image_name }}:latest
+            ${{ steps.upstream.outputs.image_name }}:stable-alpine
+            ${{ steps.upstream.outputs.image_name }}:${{ steps.check.outputs.nginx_version }}-alpine
+            ${{ steps.upstream.outputs.image_name }}:${{ steps.check.outputs.nginx_version }}-fancyindex-${{ steps.check.outputs.fancy_clean }}-alpine
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.base.name=${{ env.BASE_IMAGE }}
+            org.opencontainers.image.base.digest=${{ steps.upstream.outputs.base_digest }}
+            dev.fancyindex.ref=${{ steps.upstream.outputs.fancyindex_ref }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            BASE_DIGEST=${{ steps.upstream.outputs.base_digest }}
+            FANCYINDEX_REF=${{ steps.upstream.outputs.fancyindex_ref }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "Base image: \`${BASE_IMAGE}\`"
+            echo "Base digest: \`${{ steps.upstream.outputs.base_digest }}\`"
+            echo "ngx-fancyindex ref: \`${{ steps.upstream.outputs.fancyindex_ref }}\`"
+            if [ "${{ steps.check.outputs.should_build }}" = "true" ]; then
+              echo "Built successfully"
+              echo "NGINX version: \`${{ steps.check.outputs.nginx_version }}\`"
+              echo "Image: \`${{ steps.upstream.outputs.image_name }}:latest\`"
+            else
+              echo "Skipped build"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
